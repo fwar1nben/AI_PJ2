@@ -27,6 +27,112 @@
 | `requirements-rocm.txt` | ROCm 环境下除 PyTorch 外的 Python 依赖 |
 | `docs/methods.md` | 两种方案的详细说明和实验建议 |
 
+## 端到端提交流程
+
+完整流程是：检查环境、训练 LoRA adapter、选择是否启用 Few-shot、用验证集选择最佳 `k`、生成 CSV、检查 CSV 后上传比赛平台。
+
+1. 检查 WSL/ROCm 环境：
+
+```bash
+python check_rocm_env.py
+```
+
+2. 跑小样本训练冒烟：
+
+```bash
+python qwen_ft.py \
+  --output-dir output/smoke \
+  --train-max-samples 64 \
+  --validation-max-samples 32 \
+  --eval-max-samples 32 \
+  --epochs 1 \
+  --batch-size 1 \
+  --grad-accum 1 \
+  --save-steps 20 \
+  --no-swanlab
+```
+
+3. 跑主训练，得到最佳 adapter：
+
+```bash
+python qwen_ft.py \
+  --output-dir output/qwen-lora-main \
+  --lora-r 16 \
+  --lora-alpha 32 \
+  --lora-dropout 0.05 \
+  --learning-rate 2e-4 \
+  --epochs 6 \
+  --batch-size 2 \
+  --grad-accum 8
+```
+
+最佳 adapter 默认保存在：
+
+```text
+output/qwen-lora-main/best_adapter
+```
+
+4. 在验证集上选择 Few-shot 的最佳 `k`。不要用 `test.json` 选 `k`：
+
+```bash
+python eval_fewshot.py --adapter-path output/qwen-lora-main/best_adapter --few-shot-k 0 --limit 200 --output-path output/fewshot_eval_k0_200.json
+python eval_fewshot.py --adapter-path output/qwen-lora-main/best_adapter --few-shot-k 1 --limit 200 --output-path output/fewshot_eval_k1_200.json
+python eval_fewshot.py --adapter-path output/qwen-lora-main/best_adapter --few-shot-k 3 --limit 200 --output-path output/fewshot_eval_k3_200.json
+python eval_fewshot.py --adapter-path output/qwen-lora-main/best_adapter --few-shot-k 5 --limit 200 --output-path output/fewshot_eval_k5_200.json
+```
+
+查看各个 `k` 的验证准确率：
+
+```bash
+grep -H '"accuracy"' output/fewshot_eval_k*_200.json
+```
+
+如果某个 `k` 最好，再去掉 `--limit` 跑完整验证集确认：
+
+```bash
+python eval_fewshot.py \
+  --adapter-path output/qwen-lora-main/best_adapter \
+  --few-shot-k 3 \
+  --output-path output/fewshot_eval_k3_full.json
+```
+
+5. 生成比赛可提交 CSV。若最佳方案是不启用 Few-shot：
+
+```bash
+python infer.py \
+  --adapter-path output/qwen-lora-main/best_adapter \
+  --input-path test.json \
+  --output-path submit.csv
+```
+
+若最佳方案是 `k=3`：
+
+```bash
+python infer.py \
+  --adapter-path output/qwen-lora-main/best_adapter \
+  --input-path test.json \
+  --output-path submit_fewshot_k3.csv \
+  --few-shot-k 3 \
+  --few-shot-train-path train.json
+```
+
+6. 检查 CSV 格式。比赛要求两列：`id` 和 `ret`，其中 `id` 来自 `test.json`，`ret` 是预测结果：
+
+```bash
+head -5 submit_fewshot_k3.csv
+wc -l submit_fewshot_k3.csv
+```
+
+`test.json` 有 8000 条数据，所以带表头的 CSV 应为 8001 行，开头类似：
+
+```csv
+id,ret
+0,xxx
+1,xxx
+```
+
+确认无误后，将 `submit.csv` 或 `submit_fewshot_k3.csv` 上传到比赛平台。
+
 ## WSL + ROCm 环境
 
 目标环境：Windows + WSL2 + Ubuntu 24.04 + AMD Radeon RX 9070 系列 + ROCm 7.2。
