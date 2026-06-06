@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from answer_utils import majority_vote, normalize_answer
+from retrieval_fewshot import BM25Retriever, select_few_shots
 
 
 DEFAULT_MODEL_ID = "Qwen/Qwen2.5-0.5B-Instruct"
@@ -21,6 +22,9 @@ def parse_args():
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--top-p", type=float, default=0.9)
     parser.add_argument("--limit", type=int, default=0, help="Limit rows for smoke tests; 0 means all rows.")
+    parser.add_argument("--few-shot-k", type=int, default=0)
+    parser.add_argument("--few-shot-train-path", default="train.json")
+    parser.add_argument("--few-shot-max-question-chars", type=int, default=120)
     parser.add_argument("--bf16", action="store_true", help="Use bf16 instead of the ROCm-friendly fp16 default.")
     return parser.parse_args()
 
@@ -33,19 +37,30 @@ def load_rows(path, limit=0):
     return rows
 
 
-def build_prompt(row):
-    return (
-        f"<|im_start|>system\n{row['instruction']}<|im_end|>\n"
-        f"<|im_start|>user\n{row['question']}<|im_end|>\n"
-        "<|im_start|>assistant\n"
-    )
+def load_few_shot_retriever(args):
+    if args.few_shot_k <= 0:
+        return None
+    train_rows = load_rows(args.few_shot_train_path)
+    train_rows = [row for row in train_rows if "question" in row and "answer" in row]
+    print(f"Loaded {len(train_rows)} retrieval examples from {args.few_shot_train_path}")
+    return BM25Retriever(train_rows)
 
 
-def generate_once(model, tokenizer, row, max_new_tokens, do_sample, temperature, top_p):
+def build_prompt(row, few_shots=None):
+    parts = [f"<|im_start|>system\n{row['instruction']}<|im_end|>\n"]
+    for shot in few_shots or []:
+        parts.append(f"<|im_start|>user\n{shot['question']}<|im_end|>\n")
+        parts.append(f"<|im_start|>assistant\n{normalize_answer(shot['answer'])}<|im_end|>\n")
+    parts.append(f"<|im_start|>user\n{row['question']}<|im_end|>\n")
+    parts.append("<|im_start|>assistant\n")
+    return "".join(parts)
+
+
+def generate_once(model, tokenizer, row, few_shots, max_new_tokens, do_sample, temperature, top_p):
     import torch
 
     device = next(model.parameters()).device
-    encoded = tokenizer(build_prompt(row), return_tensors="pt", add_special_tokens=False).to(device)
+    encoded = tokenizer(build_prompt(row, few_shots=few_shots), return_tensors="pt", add_special_tokens=False).to(device)
     generation_kwargs = {
         "max_new_tokens": max_new_tokens,
         "do_sample": do_sample,
@@ -62,13 +77,14 @@ def generate_once(model, tokenizer, row, max_new_tokens, do_sample, temperature,
     return tokenizer.decode(new_tokens, skip_special_tokens=True)
 
 
-def predict(row, model, tokenizer, args):
+def predict(row, model, tokenizer, args, few_shots=None):
     do_sample = args.self_consistency > 1
     raw_predictions = [
         generate_once(
             model,
             tokenizer,
             row,
+            few_shots=few_shots,
             max_new_tokens=args.max_new_tokens,
             do_sample=do_sample,
             temperature=args.temperature,
@@ -114,11 +130,20 @@ def write_submission(rows, predictions, output_path):
 def main():
     args = parse_args()
     rows = load_rows(args.input_path, limit=args.limit)
+    retriever = load_few_shot_retriever(args)
     model, tokenizer = load_model(args)
 
     from tqdm import tqdm
 
-    predictions = [predict(row, model, tokenizer, args) for row in tqdm(rows, desc="infer")]
+    predictions = []
+    for row in tqdm(rows, desc="infer"):
+        few_shots = select_few_shots(
+            row,
+            retriever,
+            top_k=args.few_shot_k,
+            max_question_chars=args.few_shot_max_question_chars,
+        )
+        predictions.append(predict(row, model, tokenizer, args, few_shots=few_shots))
     write_submission(rows, predictions, args.output_path)
     print(f"Wrote {len(predictions)} predictions to {args.output_path}")
 
