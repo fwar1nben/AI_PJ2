@@ -118,7 +118,7 @@ def training_arguments(args):
         "learning_rate": args.learning_rate,
         "save_on_each_node": True,
         "gradient_checkpointing": True,
-        "report_to": "none" if args.no_swanlab else ["swanlab"],
+        "report_to": "none",
         "seed": args.seed,
         "data_seed": args.seed,
     }
