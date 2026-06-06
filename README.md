@@ -1,6 +1,11 @@
-# 小学数学应用题 LoRA/PEFT 微调
+# 小学数学应用题自动解题
 
-本项目使用 `Qwen/Qwen2.5-0.5B-Instruct` 做 LoRA/PEFT 微调，输入小学数学应用题，输出不带单位的答案，并生成 DataFountain 可提交的 `submit.csv`。
+本项目面向课程实践“小学数学应用题自动解题”，目标是让 0.5B 或更小模型读入小学 1-6 年级数学应用题，并输出不带单位的答案。当前实现包含两种方案：
+
+- **方案一：LoRA/PEFT 微调**：对 `Qwen/Qwen2.5-0.5B-Instruct` 做参数高效微调，得到适配数学题的 LoRA adapter。
+- **方案二：检索增强 Few-shot**：推理时从 `train.json` 检索相似题作为 few-shot 示例，增强题型识别和答案格式稳定性。
+
+详细方法介绍见 [docs/methods.md](docs/methods.md)。
 
 ## 规则约束
 
@@ -8,6 +13,19 @@
 - `test.json` 只用于最终推理生成提交文件，不能用于调参或人工处理。
 - 推理模型限制为 0.5B 或更小，本仓库默认使用 Qwen2.5-0.5B。
 - 模型权重、checkpoint、SwanLab 日志和 `submit.csv` 不提交进 git。
+
+## 文件说明
+
+| 文件 | 作用 |
+| --- | --- |
+| `qwen_ft.py` | LoRA/PEFT 微调训练脚本 |
+| `infer.py` | 生成 DataFountain 提交 CSV，支持检索增强 Few-shot |
+| `eval_fewshot.py` | 在训练集固定切分上评估 Few-shot 检索增强 |
+| `answer_utils.py` | 答案规范化和 exact match 计算 |
+| `retrieval_fewshot.py` | BM25 相似题检索 |
+| `check_rocm_env.py` | WSL/ROCm/PyTorch GPU 可用性检查 |
+| `requirements-rocm.txt` | ROCm 环境下除 PyTorch 外的 Python 依赖 |
+| `docs/methods.md` | 两种方案的详细说明和实验建议 |
 
 ## WSL + ROCm 环境
 
@@ -60,9 +78,9 @@ python check_rocm_env.py
 - [Install Radeon software for WSL](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installrad/wsl/install-radeon.html)
 - [Install PyTorch for ROCm on WSL](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installrad/wsl/install-pytorch.html)
 
-## 训练
+## 方案一：LoRA/PEFT 微调
 
-先跑一个小样本冒烟：
+先跑小样本冒烟：
 
 ```bash
 python qwen_ft.py \
@@ -91,66 +109,22 @@ python qwen_ft.py \
   --grad-accum 8
 ```
 
-训练脚本会固定 seed 从 `train.json` 切出验证集，按验证 exact match 记录 `eval_metrics.jsonl`，并把当前最佳 adapter 保存到：
+训练脚本会固定 seed 从 `train.json` 切出验证集，按验证 exact match 记录 `eval_metrics.jsonl`，并保存最佳 adapter：
 
 ```text
 output/qwen-lora-main/best_adapter
 ```
 
-如需关闭 SwanLab，追加 `--no-swanlab`。
+## 方案二：检索增强 Few-shot
 
-## 推理与提交
-
-用最佳 adapter 生成正式提交：
+先在训练集固定切分上评估不同示例数：
 
 ```bash
-python infer.py \
-  --adapter-path output/qwen-lora-main/best_adapter \
-  --input-path test.json \
-  --output-path submit.csv \
-  --max-new-tokens 32
+python eval_fewshot.py --adapter-path output/qwen-lora-main/best_adapter --few-shot-k 0 --limit 200 --output-path output/fewshot_eval_k0.json
+python eval_fewshot.py --adapter-path output/qwen-lora-main/best_adapter --few-shot-k 3 --limit 200 --output-path output/fewshot_eval_k3.json
 ```
 
-推理冒烟：
-
-```bash
-python infer.py \
-  --adapter-path output/qwen-lora-main/best_adapter \
-  --input-path test.json \
-  --output-path submit_smoke.csv \
-  --limit 5
-```
-
-如果验证集显示自一致性有提升，可以尝试：
-
-```bash
-python infer.py \
-  --adapter-path output/qwen-lora-main/best_adapter \
-  --output-path submit_sc5.csv \
-  --self-consistency 5 \
-  --temperature 0.7 \
-  --top-p 0.9
-```
-
-输出 CSV 包含 `id,ret` 表头，答案会统一后处理为整数、小数、分数、带分数或百分数格式。
-
-## 检索增强 Few-shot
-
-本路线只从 `train.json` 检索相似题作为 few-shot 示例，不使用测试集答案，也不处理测试集调参。默认推理不启用检索；通过 `--few-shot-k` 显式开启。
-
-先在训练集固定切分上评估：
-
-```bash
-python eval_fewshot.py \
-  --adapter-path output/qwen-lora-main/best_adapter \
-  --few-shot-k 3 \
-  --limit 200 \
-  --output-path output/fewshot_eval_k3.json
-```
-
-对比 `--few-shot-k 0`、`1`、`3`、`5` 的验证集 exact match，选择验证集最优的 `k` 再生成测试集提交。
-
-正式 few-shot 提交示例：
+选择验证集最优的 `k` 后生成测试集提交：
 
 ```bash
 python infer.py \
@@ -162,7 +136,16 @@ python infer.py \
   --few-shot-max-question-chars 120
 ```
 
-更详细的方法说明见 [docs/retrieval_fewshot.md](docs/retrieval_fewshot.md)。
+如果不使用 Few-shot，保持 `--few-shot-k 0` 或省略该参数即可：
+
+```bash
+python infer.py \
+  --adapter-path output/qwen-lora-main/best_adapter \
+  --input-path test.json \
+  --output-path submit.csv
+```
+
+输出 CSV 包含 `id,ret` 表头，答案会统一后处理为整数、小数、分数、带分数或百分数格式。
 
 ## Git 工作流
 
@@ -170,7 +153,7 @@ python infer.py \
 
 ```bash
 git status --short
-python -m py_compile qwen_ft.py infer.py answer_utils.py check_rocm_env.py
+python -m py_compile qwen_ft.py infer.py eval_fewshot.py answer_utils.py retrieval_fewshot.py check_rocm_env.py
 git add <changed-files>
 git commit -m "简短说明"
 ```
