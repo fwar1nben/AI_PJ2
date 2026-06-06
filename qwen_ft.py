@@ -32,6 +32,8 @@ def parse_args():
     parser.add_argument("--model-id", default=DEFAULT_MODEL_ID)
     parser.add_argument("--cache-dir", default="./")
     parser.add_argument("--eval-ratio", type=float, default=0.1)
+    parser.add_argument("--train-max-samples", type=int, default=0)
+    parser.add_argument("--validation-max-samples", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-length", type=int, default=384)
     parser.add_argument("--lora-r", type=int, default=16)
@@ -261,6 +263,10 @@ def main():
 
     examples = load_examples(args.train_path)
     train_examples, eval_examples = split_train_eval(examples, args.eval_ratio, args.seed)
+    if args.train_max_samples and args.train_max_samples > 0:
+        train_examples = train_examples[: args.train_max_samples]
+    if args.validation_max_samples and args.validation_max_samples > 0:
+        eval_examples = eval_examples[: args.validation_max_samples]
     print(f"Loaded {len(examples)} rows from {args.train_path}")
     print(f"Training rows: {len(train_examples)}; validation rows: {len(eval_examples)}")
 
