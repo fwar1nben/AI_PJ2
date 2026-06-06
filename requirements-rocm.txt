@@ -1,0 +1,7 @@
+accelerate>=1.0.0
+modelscope>=1.20.0
+numpy==1.26.4
+peft>=0.13.0
+swanlab>=0.5.0
+tqdm>=4.66.0
+transformers>=4.46.0
