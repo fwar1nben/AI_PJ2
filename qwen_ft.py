@@ -4,6 +4,14 @@ import json
 import random
 from pathlib import Path
 
+from answer_utils import exact_match, normalize_answer
+
+try:
+    from transformers import TrainerCallback
+except ImportError:
+    class TrainerCallback:
+        pass
+
 
 DEFAULT_MODEL_ID = "Qwen/Qwen2.5-0.5B-Instruct"
 TARGET_MODULES = [
@@ -35,10 +43,12 @@ def parse_args():
     parser.add_argument("--grad-accum", type=int, default=8)
     parser.add_argument("--logging-steps", type=int, default=10)
     parser.add_argument("--save-steps", type=int, default=500)
+    parser.add_argument("--eval-max-samples", type=int, default=0)
+    parser.add_argument("--eval-max-new-tokens", type=int, default=32)
     parser.add_argument("--no-swanlab", action="store_true")
     parser.add_argument("--swanlab-project", default="Qwen2.5-0.5B-math-lora")
     parser.add_argument("--swanlab-experiment", default="qwen25-05b-lora-math")
-    parser.add_argument("--fp16", action="store_true", help="Use fp16 instead of bf16.")
+    parser.add_argument("--bf16", action="store_true", help="Use bf16 instead of the ROCm-friendly fp16 default.")
     return parser.parse_args()
 
 
@@ -120,10 +130,10 @@ def training_arguments(args):
     if "save_strategy" in signature.parameters:
         kwargs["save_strategy"] = "steps"
 
-    if args.fp16:
-        kwargs["fp16"] = True
-    else:
+    if args.bf16:
         kwargs["bf16"] = True
+    else:
+        kwargs["fp16"] = True
 
     return TrainingArguments(**kwargs)
 
@@ -148,6 +158,98 @@ def maybe_swanlab_callback(args):
     ]
 
 
+def decode_prediction(model, tokenizer, example, max_new_tokens):
+    device = next(model.parameters()).device
+    encoded = tokenizer(build_prompt(example), return_tensors="pt", add_special_tokens=False).to(device)
+    generated = model.generate(
+        **encoded,
+        max_new_tokens=max_new_tokens,
+        do_sample=False,
+        pad_token_id=tokenizer.pad_token_id,
+        eos_token_id=tokenizer.eos_token_id,
+    )
+    new_tokens = generated[0][encoded["input_ids"].shape[-1] :]
+    return tokenizer.decode(new_tokens, skip_special_tokens=True)
+
+
+def evaluate_exact_match(model, tokenizer, examples, max_new_tokens, max_samples=0):
+    if max_samples and max_samples > 0:
+        examples = examples[:max_samples]
+    total = len(examples)
+    if total == 0:
+        return {"accuracy": 0.0, "correct": 0, "total": 0, "errors": []}
+
+    from tqdm import tqdm
+
+    was_training = model.training
+    model.eval()
+    correct = 0
+    errors = []
+    for row in tqdm(examples, desc="validation exact match"):
+        prediction = decode_prediction(model, tokenizer, row, max_new_tokens)
+        pred_answer = normalize_answer(prediction)
+        gold_answer = normalize_answer(row["answer"])
+        matched = exact_match(pred_answer, gold_answer)
+        correct += int(matched)
+        if not matched and len(errors) < 100:
+            errors.append(
+                {
+                    "id": row.get("id"),
+                    "question": row["question"],
+                    "gold": gold_answer,
+                    "prediction": pred_answer,
+                    "raw_prediction": prediction,
+                }
+            )
+    if was_training:
+        model.train()
+    return {"accuracy": correct / total, "correct": correct, "total": total, "errors": errors}
+
+
+class ExactMatchBestAdapterCallback(TrainerCallback):
+    def __init__(self, tokenizer, eval_examples, output_dir, max_new_tokens, max_samples):
+        self.tokenizer = tokenizer
+        self.eval_examples = eval_examples
+        self.output_dir = Path(output_dir)
+        self.max_new_tokens = max_new_tokens
+        self.max_samples = max_samples
+        self.best_accuracy = -1.0
+
+    def on_epoch_end(self, args, state, control, model=None, **kwargs):
+        if not self.eval_examples or model is None:
+            return control
+
+        metrics = evaluate_exact_match(
+            model,
+            self.tokenizer,
+            self.eval_examples,
+            max_new_tokens=self.max_new_tokens,
+            max_samples=self.max_samples,
+        )
+        metrics["epoch"] = state.epoch
+        metrics_path = self.output_dir / "eval_metrics.jsonl"
+        with open(metrics_path, "a", encoding="utf-8") as file:
+            file.write(json.dumps({k: v for k, v in metrics.items() if k != "errors"}, ensure_ascii=False) + "\n")
+
+        epoch_label = str(state.epoch).replace(".", "_")
+        errors_path = self.output_dir / f"eval_errors_epoch_{epoch_label}.json"
+        with open(errors_path, "w", encoding="utf-8") as file:
+            json.dump(metrics["errors"], file, ensure_ascii=False, indent=2)
+
+        if metrics["accuracy"] > self.best_accuracy:
+            self.best_accuracy = metrics["accuracy"]
+            best_dir = self.output_dir / "best_adapter"
+            model.save_pretrained(best_dir)
+            self.tokenizer.save_pretrained(best_dir)
+            with open(self.output_dir / "best_metrics.json", "w", encoding="utf-8") as file:
+                json.dump({k: v for k, v in metrics.items() if k != "errors"}, file, ensure_ascii=False, indent=2)
+            print(f"New best exact match: {metrics['accuracy']:.4f}; saved to {best_dir}")
+        else:
+            print(f"Exact match: {metrics['accuracy']:.4f}; best remains {self.best_accuracy:.4f}")
+
+        return control
+
+
 def main():
     import torch
     from modelscope import AutoTokenizer, snapshot_download
@@ -167,7 +269,7 @@ def main():
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    dtype = torch.float16 if args.fp16 else torch.bfloat16
+    dtype = torch.bfloat16 if args.bf16 else torch.float16
     model = AutoModelForCausalLM.from_pretrained(model_dir, device_map="auto", torch_dtype=dtype)
     model.enable_input_require_grads()
 
@@ -185,17 +287,39 @@ def main():
     model = get_peft_model(model, lora_config)
     model.print_trainable_parameters()
 
+    callbacks = maybe_swanlab_callback(args)
+    if eval_examples:
+        callbacks.append(
+            ExactMatchBestAdapterCallback(
+                tokenizer=tokenizer,
+                eval_examples=eval_examples,
+                output_dir=args.output_dir,
+                max_new_tokens=args.eval_max_new_tokens,
+                max_samples=args.eval_max_samples,
+            )
+        )
+
     trainer = Trainer(
         model=model,
         args=training_arguments(args),
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
         data_collator=DataCollatorForSeq2Seq(tokenizer=tokenizer, padding=True),
-        callbacks=maybe_swanlab_callback(args),
+        callbacks=callbacks,
     )
 
     trainer.train()
     trainer.save_model(Path(args.output_dir) / "final_adapter")
+    if eval_examples:
+        final_metrics = evaluate_exact_match(
+            model,
+            tokenizer,
+            eval_examples,
+            max_new_tokens=args.eval_max_new_tokens,
+            max_samples=args.eval_max_samples,
+        )
+        with open(Path(args.output_dir) / "final_metrics.json", "w", encoding="utf-8") as file:
+            json.dump({k: v for k, v in final_metrics.items() if k != "errors"}, file, ensure_ascii=False, indent=2)
 
     if not args.no_swanlab:
         import swanlab
