@@ -11,8 +11,8 @@
 3. 跑主训练，得到 `output/qwen-lora-main/best_adapter`。
 4. 用 `eval_fewshot.py` 在 `train.json` 的固定验证切分上比较 `few-shot-k=0/1/3/5`。
 5. 用验证集 `accuracy` 最高的 `k` 作为最终推理参数。
-6. 用 `infer.py` 读取 `test.json` 并生成包含 `id,ret` 两列的提交 CSV。
-7. 用 `head` 和 `wc -l` 检查 CSV 表头和行数，确认后上传比赛平台。
+6. 用 `infer.py` 读取 `test.json` 并生成每行 `id,ret` 的提交 CSV。
+7. 用 `head` 和 `wc -l` 检查 CSV 内容和行数，确认没有表头后上传比赛平台。
 
 关键原则：`test.json` 只用于最终推理，不能用来选择 `k`、调 prompt、人工修答案。
 
@@ -172,7 +172,7 @@ head -5 submit_fewshot_k3.csv
 wc -l submit_fewshot_k3.csv
 ```
 
-提交文件必须包含 `id,ret` 两列，`id` 是 `test.json` 中的题目 id，`ret` 是预测答案。`test.json` 有 8000 条数据，所以带表头应为 8001 行。
+提交文件每行必须包含 `id,ret` 两列，`id` 是 `test.json` 中的题目 id，`ret` 是预测答案；不要在第一行写 `id,ret` 表头。`test.json` 有 8000 条数据，所以 CSV 应为 8000 行。
 
 ### 报告记录点
 

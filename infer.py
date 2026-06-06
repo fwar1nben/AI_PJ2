@@ -122,7 +122,6 @@ def load_model(args):
 def write_submission(rows, predictions, output_path):
     with open(output_path, "w", encoding="utf-8", newline="") as file:
         writer = csv.writer(file)
-        writer.writerow(["id", "ret"])
         for row, prediction in zip(rows, predictions):
             writer.writerow([row["id"], prediction])
 

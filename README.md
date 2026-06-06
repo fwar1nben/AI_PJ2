@@ -116,17 +116,16 @@ python infer.py \
   --few-shot-train-path train.json
 ```
 
-6. 检查 CSV 格式。比赛要求两列：`id` 和 `ret`，其中 `id` 来自 `test.json`，`ret` 是预测结果：
+6. 检查 CSV 格式。比赛要求每行两列：第一列是 `test.json` 中的题目 `id`，第二列是预测结果 `ret`。提交文件不要写表头：
 
 ```bash
 head -5 submit_fewshot_k3.csv
 wc -l submit_fewshot_k3.csv
 ```
 
-`test.json` 有 8000 条数据，所以带表头的 CSV 应为 8001 行，开头类似：
+`test.json` 有 8000 条数据，所以 CSV 应为 8000 行，开头类似：
 
 ```csv
-id,ret
 0,xxx
 1,xxx
 ```
@@ -251,7 +250,7 @@ python infer.py \
   --output-path submit.csv
 ```
 
-输出 CSV 包含 `id,ret` 表头，答案会统一后处理为整数、小数、分数、带分数或百分数格式。
+输出 CSV 不包含表头，每行格式为 `id,ret`，答案会统一后处理为整数、小数、分数、带分数或百分数格式。
 
 ## Git 工作流
 
