@@ -134,6 +134,36 @@ python infer.py \
 
 输出 CSV 包含 `id,ret` 表头，答案会统一后处理为整数、小数、分数、带分数或百分数格式。
 
+## 检索增强 Few-shot
+
+本路线只从 `train.json` 检索相似题作为 few-shot 示例，不使用测试集答案，也不处理测试集调参。默认推理不启用检索；通过 `--few-shot-k` 显式开启。
+
+先在训练集固定切分上评估：
+
+```bash
+python eval_fewshot.py \
+  --adapter-path output/qwen-lora-main/best_adapter \
+  --few-shot-k 3 \
+  --limit 200 \
+  --output-path output/fewshot_eval_k3.json
+```
+
+对比 `--few-shot-k 0`、`1`、`3`、`5` 的验证集 exact match，选择验证集最优的 `k` 再生成测试集提交。
+
+正式 few-shot 提交示例：
+
+```bash
+python infer.py \
+  --adapter-path output/qwen-lora-main/best_adapter \
+  --input-path test.json \
+  --output-path submit_fewshot_k3.csv \
+  --few-shot-k 3 \
+  --few-shot-train-path train.json \
+  --few-shot-max-question-chars 120
+```
+
+更详细的方法说明见 [docs/retrieval_fewshot.md](docs/retrieval_fewshot.md)。
+
 ## Git 工作流
 
 建议每完成一个可验证改动就提交一次：
